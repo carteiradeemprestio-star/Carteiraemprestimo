@@ -1,0 +1,74 @@
+# =====================================================================
+# ROBO QUE MANTEM O SUPABASE ACORDADO
+# O plano gratuito do Supabase pausa o projeto quando o banco fica 7 dias
+# sem uso. Este robo roda todo dia, faz uma consulta de verdade no banco
+# (funcao manter_ativo, criada no 02) e confere a resposta.
+# Se o banco nao responder, o GitHub te avisa por e-mail (e no Telegram,
+# se voce cadastrar os dois segredos opcionais).
+#
+# ONDE COLOCAR: num repositorio PRIVADO do GitHub, neste caminho:
+#   .github/workflows/manter-supabase-ativo.yml
+# SEGREDOS (Settings > Secrets and variables > Actions > New repository secret):
+#   SUPABASE_URL       ex.: https://abcdefghij.supabase.co
+#   SUPABASE_KEY       a chave publishable (sb_publishable_...) em Project Settings > API Keys
+#                      (projeto antigo: pode ser a chave anon public)
+#   TELEGRAM_TOKEN e TELEGRAM_CHAT_ID  (opcionais: aviso de falha no Telegram)
+# =====================================================================
+name: Manter Supabase ativo
+
+on:
+  schedule:
+    - cron: "23 10 * * *"   # todo dia as 07:23 de Brasilia (10:23 UTC)
+  workflow_dispatch:         # botao "Run workflow" para testar na hora
+
+permissions:
+  contents: read
+
+jobs:
+  cutucar-banco:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cutucar o banco
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_KEY:-}" ]; then
+            echo "::error::Faltam os segredos SUPABASE_URL e SUPABASE_KEY (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          URL="${SUPABASE_URL%/}/rest/v1/rpc/manter_ativo"
+          for tentativa in 1 2 3; do
+            CODIGO=$(curl -sS -m 30 -o resposta.json -w '%{http_code}' -X POST "$URL" \
+              -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" \
+              -H "Content-Type: application/json" -d '{"p_origem":"github"}')
+            echo "Tentativa $tentativa: HTTP $CODIGO $(head -c 300 resposta.json 2>/dev/null)"
+            if [ "$CODIGO" = "200" ] && grep -q '"ok"[[:space:]]*:[[:space:]]*true' resposta.json; then
+              echo "Banco acordado."
+              { echo "### Banco acordado"; echo; cat resposta.json; echo; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              exit 0
+            fi
+            [ "$tentativa" -lt 3 ] && sleep "${ESPERA:-30}"
+          done
+          case "$CODIGO" in
+            401|403) echo "::error::Chave recusada. Copie de novo a chave publishable (Project Settings > API Keys) no segredo SUPABASE_KEY." ;;
+            404) echo "::error::Funcao manter_ativo nao encontrada. Rode o arquivo 02 no SQL Editor do Supabase." ;;
+            *) echo "::error::O Supabase nao respondeu. Abra supabase.com e veja se o projeto esta pausado (Resume project)." ;;
+          esac
+          exit 1
+
+      - name: Avisar no Telegram se falhar (opcional)
+        if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ]; then
+            curl -sS -m 20 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" \
+              --data-urlencode "text=Robo da carteira: o Supabase nao respondeu hoje. Entre em supabase.com e confira se o projeto pausou." > /dev/null
+            echo "Aviso enviado no Telegram."
+          else
+            echo "Telegram nao configurado (opcional). O aviso de falha vai pelo e-mail do GitHub."
+          fi
